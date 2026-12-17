@@ -22,8 +22,33 @@ const DEFAULT_SETTINGS = {
   apiKey: "",
   model: "",
   maxTokens: "300",
+  primaryTimeoutSeconds: "25",
+  fallbackEnabled: false,
+  fallbackEndpointUrl: "",
+  fallbackApiKey: "",
+  fallbackModels: "gemini-2.5-flash, gemini-2.5-flash-lite",
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
 };
+
+function parseModelList(raw, defaultModels) {
+  const models = String(raw || "")
+    .split(/[,\s]+/)
+    .map((m) => m.trim())
+    .filter(Boolean);
+  return models.length > 0 ? models : [...defaultModels];
+}
+
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
 
 function cleanAltText(raw) {
   if (typeof raw !== "string") return "";
@@ -156,6 +181,21 @@ class AutoAltTextSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("Primary timeout (seconds)")
+      .setDesc(
+        "Seconds to wait for the primary endpoint before failing or falling back to Gemini (5–120).",
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder("25")
+          .setValue(String(settings.primaryTimeoutSeconds ?? "25"))
+          .onChange(async (value) => {
+            settings.primaryTimeoutSeconds = value.trim() || "25";
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
       .setName("System prompt")
       .setDesc("Instructions sent to the vision model when generating alt text.")
       .addTextArea((area) =>
@@ -178,6 +218,80 @@ class AutoAltTextSettingTab extends PluginSettingTab {
           .setButtonText("Test connection")
           .onClick(() => this.plugin.testEndpoint()),
       );
+
+    new Setting(containerEl)
+      .setName("Enable Gemini fallback")
+      .setDesc(
+        "Automatically fall back to Google Gemini if the primary endpoint fails or times out.",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(Boolean(settings.fallbackEnabled)).onChange(async (value) => {
+          settings.fallbackEnabled = value;
+          await this.plugin.saveSettings();
+          this.refresh();
+        }),
+      );
+
+    if (settings.fallbackEnabled) {
+      new Setting(containerEl)
+        .setName("Fallback Gemini API key")
+        .setDesc(
+          "Stored only on this device. Used automatically if the primary endpoint fails or times out.",
+        )
+        .addText((text) =>
+          text
+            .setPlaceholder("AIza...")
+            .setValue(settings.fallbackApiKey || "")
+            .onChange(async (value) => {
+              settings.fallbackApiKey = value.trim();
+              await this.plugin.saveSettings();
+            }),
+        );
+
+      new Setting(containerEl)
+        .setName("Fallback Gemini model(s)")
+        .setDesc(
+          "Comma-separated Gemini model IDs tried in order if one is overloaded or rate-limited.",
+        )
+        .addText((text) =>
+          text
+            .setPlaceholder("gemini-2.5-flash, gemini-2.5-flash-lite")
+            .setValue(
+              settings.fallbackModels ||
+                "gemini-2.5-flash, gemini-2.5-flash-lite",
+            )
+            .onChange(async (value) => {
+              settings.fallbackModels = value.trim();
+              await this.plugin.saveSettings();
+            }),
+        );
+
+      new Setting(containerEl)
+        .setName("Fallback Gemini base URL")
+        .setDesc(
+          "Optional; leave blank for the official Google Gemini API.",
+        )
+        .addText((text) =>
+          text
+            .setPlaceholder("https://generativelanguage.googleapis.com")
+            .setValue(settings.fallbackEndpointUrl || "")
+            .onChange(async (value) => {
+              settings.fallbackEndpointUrl = value.trim();
+              await this.plugin.saveSettings();
+            }),
+        );
+
+      new Setting(containerEl)
+        .setName("Authorize & test fallback")
+        .setDesc(
+          "Grants network access to the fallback Gemini origin and verifies connectivity.",
+        )
+        .addButton((button) =>
+          button
+            .setButtonText("Test fallback")
+            .onClick(() => this.plugin.testFallbackEndpoint()),
+        );
+    }
   }
 }
 
@@ -206,13 +320,20 @@ class AutoAltTextPlugin extends Plugin {
     await this.saveLocalData(this.settings);
   }
 
+  _resolveGeminiUrl(baseUrl, model) {
+    const base = (
+      baseUrl || "https://generativelanguage.googleapis.com"
+    ).replace(/\/+$/, "");
+    const resolvedModel = model || "gemini-2.5-flash";
+    return `${base}/v1beta/models/${encodeURIComponent(resolvedModel)}:generateContent`;
+  }
+
   _resolveTargetUrl() {
     if (this.settings.provider === "gemini") {
-      const base = (
-        this.settings.endpointUrl || "https://generativelanguage.googleapis.com"
-      ).replace(/\/+$/, "");
-      const model = this.settings.model || "gemini-2.5-flash";
-      return `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      return this._resolveGeminiUrl(
+        this.settings.endpointUrl,
+        this.settings.model,
+      );
     }
     return this.settings.endpointUrl;
   }
@@ -243,8 +364,11 @@ class AutoAltTextPlugin extends Plugin {
         if (this.settings.apiKey) {
           headers["Authorization"] = `Bearer ${this.settings.apiKey}`;
         }
-      } else if (this.settings.apiKey) {
-        headers["x-goog-api-key"] = this.settings.apiKey;
+      } else {
+        checkUrl = targetUrl.replace(/:generateContent$/, "");
+        if (this.settings.apiKey) {
+          headers["x-goog-api-key"] = this.settings.apiKey;
+        }
       }
       const res = await fetch(checkUrl, { method: "GET", headers });
       if (res.ok || (this.settings.provider === "gemini" && res.status === 405)) {
@@ -260,9 +384,55 @@ class AutoAltTextPlugin extends Plugin {
     }
   }
 
+  async testFallbackEndpoint() {
+    if (!this.settings.fallbackApiKey) {
+      new Notice("Auto Alt Text: Set a fallback Gemini API key first.", 4000);
+      return;
+    }
+    const models = parseModelList(this.settings.fallbackModels, [
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
+    ]);
+    const targetUrl = this._resolveGeminiUrl(
+      this.settings.fallbackEndpointUrl,
+      models[0],
+    );
+    const allowed = await requestFetchPermission(targetUrl);
+    if (!allowed) {
+      new Notice("Auto Alt Text: Fallback network permission was declined.", 4000);
+      return;
+    }
+    try {
+      const checkUrl = targetUrl.replace(/:generateContent$/, "");
+      const res = await fetch(checkUrl, {
+        method: "GET",
+        headers: { "x-goog-api-key": this.settings.fallbackApiKey },
+      });
+      if (res.ok || res.status === 405) {
+        new Notice(
+          `Auto Alt Text: Fallback Gemini (${models[0]}) authorized and reachable.`,
+          4000,
+        );
+      } else {
+        new Notice(
+          `Auto Alt Text: Fallback Gemini responded HTTP ${res.status}.`,
+          4000,
+        );
+      }
+    } catch (error) {
+      new Notice(
+        `Auto Alt Text: Fallback connection failed (${error?.message || error}).`,
+        4000,
+      );
+    }
+  }
+
   async _handleAltRequest(image, context) {
-    const targetUrl = this._resolveTargetUrl();
-    if (!targetUrl) {
+    const primaryUrl = this._resolveTargetUrl();
+    const hasFallback = Boolean(
+      this.settings.fallbackEnabled && this.settings.fallbackApiKey,
+    );
+    if (!primaryUrl && !hasFallback) {
       if (context.reason === "regenerate") {
         new Notice(
           "Auto Alt Text: Configure an endpoint URL in plugin settings.",
@@ -272,34 +442,108 @@ class AutoAltTextPlugin extends Plugin {
       return;
     }
 
-    const allowed = await requestFetchPermission(targetUrl);
-    if (!allowed) {
-      new Notice("Auto Alt Text: Endpoint permission declined.", 4000);
-      return;
+    const timeoutMs =
+      Math.max(
+        5,
+        Math.min(120, parseInt(this.settings.primaryTimeoutSeconds, 10) || 25),
+      ) * 1000;
+
+    let lastError = null;
+
+    if (primaryUrl) {
+      const allowed = await requestFetchPermission(primaryUrl);
+      if (!allowed) {
+        lastError = new Error("Endpoint permission declined");
+        if (!hasFallback) {
+          new Notice("Auto Alt Text: Endpoint permission declined.", 4000);
+          return;
+        }
+      } else {
+        try {
+          const callPromise =
+            this.settings.provider === "gemini"
+              ? this._callGemini(primaryUrl, context, {
+                  apiKey: this.settings.apiKey,
+                })
+              : this._callOpenAI(primaryUrl, context, {
+                  apiKey: this.settings.apiKey,
+                  model: this.settings.model,
+                });
+          const altText = await withTimeout(
+            callPromise,
+            timeoutMs,
+            "Primary endpoint",
+          );
+          const cleaned = cleanAltText(altText);
+          if (cleaned) {
+            image.setAltText(cleaned);
+            return;
+          }
+          throw new Error("Empty alt text response");
+        } catch (error) {
+          lastError = error;
+          console.warn(
+            "[auto-alt-text] primary endpoint failed:",
+            error?.message || error,
+          );
+        }
+      }
     }
 
-    try {
-      const altText =
-        this.settings.provider === "gemini"
-          ? await this._callGemini(targetUrl, context)
-          : await this._callOpenAI(targetUrl, context);
-      const cleaned = cleanAltText(altText);
-      if (cleaned) {
-        image.setAltText(cleaned);
-      }
-    } catch (error) {
-      console.error("[auto-alt-text] generation failed:", error);
-      new Notice(
-        `Auto Alt Text failed: ${error?.message || "request error"}`,
-        4000,
+    if (hasFallback) {
+      const models = parseModelList(this.settings.fallbackModels, [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+      ]);
+      const firstUrl = this._resolveGeminiUrl(
+        this.settings.fallbackEndpointUrl,
+        models[0],
       );
+      const fallbackAllowed = await requestFetchPermission(firstUrl);
+      if (!fallbackAllowed) {
+        lastError = new Error("Fallback endpoint permission declined");
+      } else {
+        for (const model of models) {
+          const modelUrl = this._resolveGeminiUrl(
+            this.settings.fallbackEndpointUrl,
+            model,
+          );
+          try {
+            const altText = await withTimeout(
+              this._callGemini(modelUrl, context, {
+                apiKey: this.settings.fallbackApiKey,
+              }),
+              30000,
+              `Gemini (${model})`,
+            );
+            const cleaned = cleanAltText(altText);
+            if (cleaned) {
+              image.setAltText(cleaned);
+              return;
+            }
+            throw new Error("Empty alt text response");
+          } catch (error) {
+            lastError = error;
+            console.warn(
+              `[auto-alt-text] fallback Gemini (${model}) failed:`,
+              error?.message || error,
+            );
+          }
+        }
+      }
     }
+
+    console.error("[auto-alt-text] generation failed:", lastError);
+    new Notice(
+      `Auto Alt Text failed: ${lastError?.message || "request error"}`,
+      4000,
+    );
   }
 
-  async _callOpenAI(url, context) {
+  async _callOpenAI(url, context, { apiKey = "", model = "" } = {}) {
     const headers = { "Content-Type": "application/json" };
-    if (this.settings.apiKey) {
-      headers["Authorization"] = `Bearer ${this.settings.apiKey}`;
+    if (apiKey) {
+      headers["Authorization"] = `Bearer ${apiKey}`;
     }
     const maxTokens = Math.max(
       64,
@@ -310,7 +554,7 @@ class AutoAltTextPlugin extends Plugin {
       : "Write accessibility alt text for this image.";
 
     const payload = {
-      ...(this.settings.model ? { model: this.settings.model } : {}),
+      ...(model ? { model } : {}),
       messages: [
         {
           role: "system",
@@ -341,8 +585,8 @@ class AutoAltTextPlugin extends Plugin {
     return data?.choices?.[0]?.message?.content || "";
   }
 
-  async _callGemini(url, context) {
-    if (!this.settings.apiKey) {
+  async _callGemini(url, context, { apiKey = "" } = {}) {
+    if (!apiKey) {
       throw new Error("Gemini API key is required");
     }
     const parsed = parseDataUrl(context.dataUrl);
@@ -385,7 +629,7 @@ class AutoAltTextPlugin extends Plugin {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-goog-api-key": this.settings.apiKey,
+        "x-goog-api-key": apiKey,
       },
       body: JSON.stringify(payload),
     });
