@@ -1,0 +1,10 @@
+{
+  "id": "auto-alt-text",
+  "name": "Auto Alt Text",
+  "version": "0.1.0",
+  "author": "dave-9000ish",
+  "description": "Automatically generates accessible alt text when you attach images in the post composer using any OpenAI-compatible or Gemini vision API.",
+  "permissions": {
+    "userFetch": true
+  }
+}
