@@ -7,6 +7,20 @@ const {
   requestFetchPermission,
 } = require("@impro.social/impro-plugin");
 
+const GOOGLE_ORIGIN = "https://generativelanguage.googleapis.com";
+const DEFAULT_GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash"];
+const LEGACY_FALLBACK_MODELS = "gemini-2.5-flash,gemini-2.5-flash-lite";
+const FALLBACK_ATTEMPT_MS = 15000;
+const MAX_ALT_LENGTH = 2000;
+const MAX_REQUEST_LENGTH = 1000000;
+
+// A red circle and a blue rectangle on a light background.
+const SAMPLE_IMAGE =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABACAIAAABqVuVZAAAA5klEQVR4nO3ZwQ3CMAxA0S7BCgzCIMzJA" +
+  "myEBEeYoCVO2tjVk/4A9pNvXj7vl1Zapk+QPECAAAEClDhAgAABApQ4QIAAAQKUOEBHAT2vt+nL5AL6iaw3fbdpQJs0A5ku98d+7QLU" +
+  "pNNvVAwooNNpVAkorNNjVAaoUydsVANoiE7MCFB9oIE6ASNAgAABAnSgTqtRdiAXBAgQIEC5gcYaNekAOgvQKKNWnUpA/UYBnWJAPUY" +
+  "xnXpAMaOwTkmgVqMenapAfzJ10iTJb/4ooLMGCBAgQIASBwgQIECAEgcIECBAgBIHaKMvhEf+oPVsyUYAAAAASUVORK5CYII=";
+
 const DEFAULT_SYSTEM_PROMPT =
   "You write concise, accurate accessibility alt text for Bluesky social media posts. " +
   "Describe what is actually visible in the image clearly and objectively in 1 to 4 sentences " +
@@ -16,43 +30,61 @@ const DEFAULT_SYSTEM_PROMPT =
   "Output ONLY the alt text itself—no preamble, no labels like 'Alt text:', and no markdown fences.";
 
 const DEFAULT_SETTINGS = {
-  enabled: true,
+  enabled: false,
+  shareCaption: false,
   provider: "openai",
   endpointUrl: "",
   apiKey: "",
   model: "",
   maxTokens: "300",
   primaryTimeoutSeconds: "25",
+  totalTimeoutSeconds: "50",
   fallbackEnabled: false,
   fallbackEndpointUrl: "",
   fallbackApiKey: "",
-  fallbackModels: "gemini-2.5-flash, gemini-2.5-flash-lite",
+  fallbackModels: DEFAULT_GEMINI_MODELS.join(", "),
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
 };
 
-function parseModelList(raw, defaultModels) {
-  const models = String(raw || "")
-    .split(/[,\s]+/)
-    .map((m) => m.trim())
-    .filter(Boolean);
-  return models.length > 0 ? models : [...defaultModels];
+function parseModelList(raw) {
+  const models = String(raw || "").split(/[,\s]+/).filter(Boolean);
+  return models.length ? [...new Set(models)] : DEFAULT_GEMINI_MODELS;
 }
 
-function withTimeout(promise, ms, label) {
-  let timer = null;
-  const timeoutPromise = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
-    }, ms);
+function boundedInteger(value, defaultValue, min, max) {
+  return Math.max(min, Math.min(max, parseInt(value, 10) || defaultValue));
+}
+
+class RequestError extends Error {
+  constructor(message, retryable = false) {
+    super(message);
+    this.retryable = retryable;
+  }
+}
+
+async function beforeDeadline(deadline, timeoutError, work) {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw timeoutError;
+
+  // Impro's fetch bridge only forwards method, headers, and body. The timer
+  // limits our wait, and late responses have no path back to the composer.
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(timeoutError), remaining);
   });
-  return Promise.race([promise, timeoutPromise]).finally(() => {
-    if (timer !== null) clearTimeout(timer);
-  });
+  try {
+    return await Promise.race([timeout, work()]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function cleanAltText(raw) {
-  if (typeof raw !== "string") return "";
+  if (typeof raw !== "string") throw new RequestError("No alt text returned.");
   let text = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  if (/<\/?think>/i.test(text)) {
+    throw new RequestError("The model returned unfinished reasoning.");
+  }
   text = text.replace(/^```(?:\w+)?\s*/i, "").replace(/\s*```$/i, "").trim();
   text = text.replace(/^(?:alt\s*text|description)\s*:\s*/i, "").trim();
   if (
@@ -62,19 +94,72 @@ function cleanAltText(raw) {
     text = text.slice(1, -1).trim();
   }
   text = text.replace(/\n{3,}/g, "\n\n").trim();
-  return text.slice(0, 2000);
+  if (!text) throw new RequestError("No alt text returned.");
+  if (text.length > MAX_ALT_LENGTH) {
+    throw new RequestError("The description exceeds the 2,000-character limit.");
+  }
+  return text;
 }
 
 function parseDataUrl(dataUrl) {
-  const match = /^data:([^;,]+);base64,(.+)$/i.exec(dataUrl || "");
-  if (!match) return null;
-  return { mimeType: match[1], base64: match[2] };
+  if (typeof dataUrl !== "string") throw new RequestError("Missing image data.");
+  if (dataUrl.length > MAX_REQUEST_LENGTH) {
+    throw new RequestError("The image is too large for Impro's plugin connection.");
+  }
+  const match = /^data:(image\/[\w.+-]+);base64,([a-z0-9+/]+={0,2})$/i.exec(dataUrl);
+  if (!match) throw new RequestError("The attachment is missing a supported image.");
+  return { mimeType: match[1], data: match[2] };
+}
+
+function endpointUrl(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new RequestError("Enter a valid endpoint URL.");
+  }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash) {
+    throw new RequestError("Use an HTTP or HTTPS endpoint URL without embedded credentials or a fragment.");
+  }
+  return url;
+}
+
+function originOf(value) {
+  try {
+    return endpointUrl(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+function geminiEndpoint(base, model, apiKey) {
+  const url = endpointUrl(base || GOOGLE_ORIGIN);
+  if (url.search) throw new RequestError("Enter a Gemini base URL without query parameters.");
+  const modelId = model.replace(/^models\//, "");
+  const path = url.pathname.replace(/\/+$/, "");
+  url.pathname = `${path}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+  return { provider: "gemini", url: url.href, model: modelId, apiKey };
+}
+
+function describeRequestError(error) {
+  return error instanceof RequestError ? error.message : "The endpoint could not be reached.";
 }
 
 class AutoAltTextSettingTab extends PluginSettingTab {
   constructor(plugin) {
     super(plugin);
     this.setName("Auto Alt Text");
+  }
+
+  async updateEndpoint(urlSetting, keySetting, value, defaultUrl = "") {
+    const { settings } = this.plugin;
+    const previousOrigin = originOf(settings[urlSetting] || defaultUrl);
+    settings[urlSetting] = value.trim();
+    const nextOrigin = originOf(settings[urlSetting] || defaultUrl);
+    const clearKey = settings[keySetting] && previousOrigin && previousOrigin !== nextOrigin;
+    if (clearKey) settings[keySetting] = "";
+    await this.plugin.saveSettings();
+    if (clearKey) this.refresh();
   }
 
   display() {
@@ -86,11 +171,23 @@ class AutoAltTextSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Auto-generate on image attach")
       .setDesc(
-        "Automatically generate alt text when you attach an image in the post composer. You can still use the Generate button in the alt-text dialog when this is off.",
+        "Send attached images to the configured endpoint before you post. Generate in the alt-text dialog works with this off.",
       )
       .addToggle((toggle) =>
         toggle.setValue(settings.enabled).onChange(async (value) => {
           settings.enabled = value;
+          await this.plugin.saveSettings();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("Include draft caption")
+      .setDesc(
+        "Send up to 300 characters of your unpublished caption with the image to the primary endpoint and any Gemini fallback.",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(settings.shareCaption).onChange(async (value) => {
+          settings.shareCaption = value;
           await this.plugin.saveSettings();
         }),
       );
@@ -106,7 +203,9 @@ class AutoAltTextSettingTab extends PluginSettingTab {
           })
           .setValue(settings.provider)
           .onChange(async (value) => {
+            if (settings.provider === value) return;
             settings.provider = value;
+            settings.apiKey = "";
             await this.plugin.saveSettings();
             this.refresh();
           }),
@@ -124,41 +223,40 @@ class AutoAltTextSettingTab extends PluginSettingTab {
           .setPlaceholder(
             settings.provider === "gemini"
               ? "https://generativelanguage.googleapis.com"
-              : "https://localhost:8089/v1/chat/completions",
+              : "http://localhost:8089/v1/chat/completions",
           )
           .setValue(settings.endpointUrl)
-          .onChange(async (value) => {
-            settings.endpointUrl = value.trim();
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => this.updateEndpoint(
+            "endpointUrl", "apiKey", value, settings.provider === "gemini" ? GOOGLE_ORIGIN : "",
+          )),
       );
 
     new Setting(containerEl)
       .setName("API key")
       .setDesc(
-        "Stored only on this device (never synced to your Bluesky account preferences).",
+        "Stored on this device. Enter the endpoint first. Changing the provider or endpoint origin clears this key.",
       )
-      .addText((text) =>
-        text
-          .setPlaceholder("Optional for local servers without auth")
+      .addText((text) => {
+        text.el.setAttr("type", "password");
+        text.setPlaceholder("Optional for local servers without auth")
           .setValue(settings.apiKey)
           .onChange(async (value) => {
             settings.apiKey = value.trim();
             await this.plugin.saveSettings();
-          }),
-      );
+          });
+      });
 
     new Setting(containerEl)
       .setName("Model")
       .setDesc(
         settings.provider === "gemini"
-          ? "Gemini model ID (e.g. gemini-2.5-flash)."
+          ? `Gemini model ID. Leave blank for ${DEFAULT_GEMINI_MODELS[0]}.`
           : "Model name passed in the request body (optional for single-model llama.cpp servers).",
       )
       .addText((text) =>
         text
           .setPlaceholder(
-            settings.provider === "gemini" ? "gemini-2.5-flash" : "Qwen3.5-9B",
+            settings.provider === "gemini" ? DEFAULT_GEMINI_MODELS[0] : "Qwen3.5-9B",
           )
           .setValue(settings.model)
           .onChange(async (value) => {
@@ -183,7 +281,7 @@ class AutoAltTextSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Primary timeout (seconds)")
       .setDesc(
-        "Seconds to wait for the primary endpoint before failing or falling back to Gemini (5–120).",
+        "Time allowed for the primary model response (5–120 seconds), within the total time limit.",
       )
       .addText((text) =>
         text
@@ -191,6 +289,19 @@ class AutoAltTextSettingTab extends PluginSettingTab {
           .setValue(String(settings.primaryTimeoutSeconds ?? "25"))
           .onChange(async (value) => {
             settings.primaryTimeoutSeconds = value.trim() || "25";
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Total timeout (seconds)")
+      .setDesc("Time allowed for permissions, generation, and fallback combined (5–180 seconds).")
+      .addText((text) =>
+        text
+          .setPlaceholder("50")
+          .setValue(String(settings.totalTimeoutSeconds))
+          .onChange(async (value) => {
+            settings.totalTimeoutSeconds = value.trim() || "50";
             await this.plugin.saveSettings();
           }),
       );
@@ -211,18 +322,18 @@ class AutoAltTextSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Authorize & test endpoint")
       .setDesc(
-        "Grants network access to your endpoint origin and verifies connectivity.",
+        "Authorize the primary endpoint and ask its configured model to describe a built-in sample image.",
       )
       .addButton((button) =>
         button
-          .setButtonText("Test connection")
-          .onClick(() => this.plugin.testEndpoint()),
+          .setButtonText("Test generation")
+          .onClick(() => this.plugin.testEndpoint(false)),
       );
 
     new Setting(containerEl)
       .setName("Enable Gemini fallback")
       .setDesc(
-        "Automatically fall back to Google Gemini if the primary endpoint fails or times out.",
+        "Send the same draft image to Google Gemini or your fallback URL if the primary server times out, is unavailable, or is rate-limited.",
       )
       .addToggle((toggle) =>
         toggle.setValue(Boolean(settings.fallbackEnabled)).onChange(async (value) => {
@@ -236,17 +347,17 @@ class AutoAltTextSettingTab extends PluginSettingTab {
       new Setting(containerEl)
         .setName("Fallback Gemini API key")
         .setDesc(
-          "Stored only on this device. Used automatically if the primary endpoint fails or times out.",
+          "Stored on this device. Changing the fallback origin clears this key.",
         )
-        .addText((text) =>
-          text
-            .setPlaceholder("AIza...")
+        .addText((text) => {
+          text.el.setAttr("type", "password");
+          text.setPlaceholder("Gemini API key")
             .setValue(settings.fallbackApiKey || "")
             .onChange(async (value) => {
               settings.fallbackApiKey = value.trim();
               await this.plugin.saveSettings();
-            }),
-        );
+            });
+        });
 
       new Setting(containerEl)
         .setName("Fallback Gemini model(s)")
@@ -255,11 +366,8 @@ class AutoAltTextSettingTab extends PluginSettingTab {
         )
         .addText((text) =>
           text
-            .setPlaceholder("gemini-2.5-flash, gemini-2.5-flash-lite")
-            .setValue(
-              settings.fallbackModels ||
-                "gemini-2.5-flash, gemini-2.5-flash-lite",
-            )
+            .setPlaceholder(DEFAULT_SETTINGS.fallbackModels)
+            .setValue(settings.fallbackModels)
             .onChange(async (value) => {
               settings.fallbackModels = value.trim();
               await this.plugin.saveSettings();
@@ -275,21 +383,20 @@ class AutoAltTextSettingTab extends PluginSettingTab {
           text
             .setPlaceholder("https://generativelanguage.googleapis.com")
             .setValue(settings.fallbackEndpointUrl || "")
-            .onChange(async (value) => {
-              settings.fallbackEndpointUrl = value.trim();
-              await this.plugin.saveSettings();
-            }),
+            .onChange((value) => this.updateEndpoint(
+              "fallbackEndpointUrl", "fallbackApiKey", value, GOOGLE_ORIGIN,
+            )),
         );
 
       new Setting(containerEl)
         .setName("Authorize & test fallback")
         .setDesc(
-          "Grants network access to the fallback Gemini origin and verifies connectivity.",
+          "Authorize the fallback endpoint and ask its first model to describe the built-in sample image.",
         )
         .addButton((button) =>
           button
             .setButtonText("Test fallback")
-            .onClick(() => this.plugin.testFallbackEndpoint()),
+            .onClick(() => this.plugin.testEndpoint(true)),
         );
     }
   }
@@ -302,344 +409,266 @@ class AutoAltTextPlugin extends Plugin {
       ...DEFAULT_SETTINGS,
       ...(saved && typeof saved === "object" ? saved : {}),
     };
+    if (
+      !this.settings.fallbackEndpointUrl &&
+      parseModelList(this.settings.fallbackModels).join(",") === LEGACY_FALLBACK_MODELS
+    ) {
+      this.settings.fallbackModels = DEFAULT_SETTINGS.fallbackModels;
+    }
+    this.pendingRequests = new Map();
+    this.pendingPermissions = new Map();
 
     this.addSettingTab(new AutoAltTextSettingTab(this));
-
     this.app.on("post-composer-image-added", async (image, context) => {
-      if (!this.settings.enabled) return;
-      if (context.alt && context.alt.trim().length > 0) return;
-      await this._handleAltRequest(image, context);
+      if (!this.settings.enabled || context.alt?.trim()) return;
+      await this._handleAltRequest(image, context, false);
     });
-
     this.app.on("post-composer-image-alt-request", async (image, context) => {
-      await this._handleAltRequest(image, context);
+      await this._handleAltRequest(image, context, true);
     });
   }
 
   async saveSettings() {
-    await this.saveLocalData(this.settings);
+    await this.saveLocalData({ ...this.settings });
   }
 
-  _resolveGeminiUrl(baseUrl, model) {
-    const base = (
-      baseUrl || "https://generativelanguage.googleapis.com"
-    ).replace(/\/+$/, "");
-    const resolvedModel = model || "gemini-2.5-flash";
-    return `${base}/v1beta/models/${encodeURIComponent(resolvedModel)}:generateContent`;
-  }
-
-  _resolveTargetUrl() {
-    if (this.settings.provider === "gemini") {
-      return this._resolveGeminiUrl(
-        this.settings.endpointUrl,
-        this.settings.model,
+  _primaryEndpoint(settings) {
+    if (settings.provider === "gemini") {
+      return geminiEndpoint(
+        settings.endpointUrl, settings.model || DEFAULT_GEMINI_MODELS[0], settings.apiKey,
       );
     }
-    return this.settings.endpointUrl;
+    if (!settings.endpointUrl) return null;
+    return {
+      provider: "openai",
+      url: endpointUrl(settings.endpointUrl).href,
+      model: settings.model,
+      apiKey: settings.apiKey,
+    };
   }
 
-  async testEndpoint() {
-    const targetUrl = this._resolveTargetUrl();
-    if (!targetUrl) {
-      new Notice("Auto Alt Text: Set an endpoint URL first.", 4000);
-      return;
-    }
-    const allowed = await requestFetchPermission(targetUrl);
-    if (!allowed) {
-      new Notice("Auto Alt Text: Network permission was declined.", 4000);
-      return;
-    }
-    try {
-      let checkUrl = targetUrl;
-      const headers = {};
-      if (this.settings.provider === "openai") {
-        const parsed = new URL(targetUrl);
-        if (parsed.pathname.endsWith("/chat/completions")) {
-          parsed.pathname = parsed.pathname.replace(
-            /\/chat\/completions$/,
-            "/models",
-          );
-          checkUrl = parsed.toString();
-        }
-        if (this.settings.apiKey) {
-          headers["Authorization"] = `Bearer ${this.settings.apiKey}`;
-        }
-      } else {
-        checkUrl = targetUrl.replace(/:generateContent$/, "");
-        if (this.settings.apiKey) {
-          headers["x-goog-api-key"] = this.settings.apiKey;
-        }
-      }
-      const res = await fetch(checkUrl, { method: "GET", headers });
-      if (res.ok || (this.settings.provider === "gemini" && res.status === 405)) {
-        new Notice("Auto Alt Text: Endpoint authorized and reachable.", 4000);
-      } else {
-        new Notice(`Auto Alt Text: Endpoint responded HTTP ${res.status}.`, 4000);
-      }
-    } catch (error) {
-      new Notice(
-        `Auto Alt Text: Connection failed (${error?.message || error}).`,
-        4000,
-      );
-    }
-  }
-
-  async testFallbackEndpoint() {
-    if (!this.settings.fallbackApiKey) {
-      new Notice("Auto Alt Text: Set a fallback Gemini API key first.", 4000);
-      return;
-    }
-    const models = parseModelList(this.settings.fallbackModels, [
-      "gemini-2.5-flash",
-      "gemini-2.5-flash-lite",
-    ]);
-    const targetUrl = this._resolveGeminiUrl(
-      this.settings.fallbackEndpointUrl,
-      models[0],
+  _fallbackEndpoints(settings) {
+    const models = parseModelList(settings.fallbackModels);
+    return models.map((model) =>
+      geminiEndpoint(settings.fallbackEndpointUrl, model, settings.fallbackApiKey),
     );
-    const allowed = await requestFetchPermission(targetUrl);
-    if (!allowed) {
-      new Notice("Auto Alt Text: Fallback network permission was declined.", 4000);
-      return;
+  }
+
+  async _authorize(endpoint, deadline) {
+    if (endpoint.provider === "gemini" && !endpoint.apiKey) {
+      throw new RequestError("Enter a Gemini API key in plugin settings.");
     }
+    let allowed;
     try {
-      const checkUrl = targetUrl.replace(/:generateContent$/, "");
-      const res = await fetch(checkUrl, {
-        method: "GET",
-        headers: { "x-goog-api-key": this.settings.fallbackApiKey },
-      });
-      if (res.ok || res.status === 405) {
-        new Notice(
-          `Auto Alt Text: Fallback Gemini (${models[0]}) authorized and reachable.`,
-          4000,
-        );
-      } else {
-        new Notice(
-          `Auto Alt Text: Fallback Gemini responded HTTP ${res.status}.`,
-          4000,
-        );
-      }
-    } catch (error) {
-      new Notice(
-        `Auto Alt Text: Fallback connection failed (${error?.message || error}).`,
-        4000,
+      allowed = await beforeDeadline(
+        deadline,
+        new RequestError("Timed out waiting for endpoint permission."),
+        () => {
+          const origin = new URL(endpoint.url).origin;
+          let permission = this.pendingPermissions.get(origin);
+          if (!permission) {
+            permission = requestFetchPermission(endpoint.url).finally(() => {
+              this.pendingPermissions.delete(origin);
+            });
+            this.pendingPermissions.set(origin, permission);
+          }
+          return permission;
+        },
       );
+    } catch (error) {
+      if (error instanceof RequestError) throw error;
+      throw new RequestError("Could not check endpoint permission in Impro.");
+    }
+    if (!allowed) throw new RequestError("Network access was declined or unavailable.");
+  }
+
+  async testEndpoint(fallback) {
+    const settings = { ...this.settings };
+    const label = fallback ? "Fallback test" : "Primary test";
+    const deadline = Date.now() + boundedInteger(settings.totalTimeoutSeconds, 50, 5, 180) * 1000;
+    try {
+      const endpoint = fallback ? this._fallbackEndpoints(settings)[0] : this._primaryEndpoint(settings);
+      if (!endpoint) throw new RequestError("Configure an endpoint URL in plugin settings.");
+      await this._authorize(endpoint, deadline);
+      const testSettings = { ...settings, systemPrompt: DEFAULT_SYSTEM_PROMPT, shareCaption: false };
+      await this._attempt(
+        endpoint, { dataUrl: SAMPLE_IMAGE }, testSettings, deadline,
+        fallback ? FALLBACK_ATTEMPT_MS : boundedInteger(settings.primaryTimeoutSeconds, 25, 5, 120) * 1000,
+      );
+      new Notice(`Auto Alt Text: ${label} generated a description for the sample image.`, 4000);
+    } catch (error) {
+      new Notice(`Auto Alt Text: ${label} failed. ${describeRequestError(error)}`, 5000);
     }
   }
 
-  async _handleAltRequest(image, context) {
-    const primaryUrl = this._resolveTargetUrl();
-    const hasFallback = Boolean(
-      this.settings.fallbackEnabled && this.settings.fallbackApiKey,
-    );
-    if (!primaryUrl && !hasFallback) {
+  async _handleAltRequest(image, context, manual) {
+    const settings = { ...this.settings };
+    const imageId = context.imageId ?? image;
+    const pending = this.pendingRequests.get(imageId);
+    if (pending?.manual && !manual) return;
+    const request = { manual };
+    const initialAlt = context.alt ?? "";
+    const isCurrent = () =>
+      this.pendingRequests.get(imageId) === request &&
+      (context.alt ?? "") === initialAlt;
+    this.pendingRequests.set(imageId, request);
+    try {
+      const text = await this._generate(context, settings, isCurrent);
+      if (text && isCurrent()) image.setAltText(text);
+    } catch (error) {
+      if (isCurrent()) {
+        new Notice(`Auto Alt Text: ${describeRequestError(error)}`, 5000);
+      }
+    } finally {
+      if (this.pendingRequests.get(imageId) === request) {
+        this.pendingRequests.delete(imageId);
+      }
+    }
+  }
+
+  async _generate(context, settings, isCurrent) {
+    const deadline = Date.now() + boundedInteger(settings.totalTimeoutSeconds, 50, 5, 180) * 1000;
+    const primary = this._primaryEndpoint(settings);
+    const useFallback = settings.fallbackEnabled && settings.fallbackApiKey;
+    if (primary) {
+      await this._authorize(primary, deadline);
+      if (!isCurrent()) return null;
+      try {
+        return await this._attempt(
+          primary, context, settings, deadline,
+          boundedInteger(settings.primaryTimeoutSeconds, 25, 5, 120) * 1000,
+        );
+      } catch (error) {
+        if (!useFallback || !error.retryable) throw error;
+      }
+    }
+    if (!useFallback) {
       if (context.reason === "regenerate") {
-        new Notice(
-          "Auto Alt Text: Configure an endpoint URL in plugin settings.",
-          4000,
-        );
+        throw new RequestError("Configure an endpoint URL in plugin settings.");
       }
-      return;
+      return null;
     }
 
-    const timeoutMs =
-      Math.max(
-        5,
-        Math.min(120, parseInt(this.settings.primaryTimeoutSeconds, 10) || 25),
-      ) * 1000;
-
-    let lastError = null;
-
-    if (primaryUrl) {
-      const allowed = await requestFetchPermission(primaryUrl);
-      if (!allowed) {
-        lastError = new Error("Endpoint permission declined");
-        if (!hasFallback) {
-          new Notice("Auto Alt Text: Endpoint permission declined.", 4000);
-          return;
-        }
-      } else {
-        try {
-          const callPromise =
-            this.settings.provider === "gemini"
-              ? this._callGemini(primaryUrl, context, {
-                  apiKey: this.settings.apiKey,
-                })
-              : this._callOpenAI(primaryUrl, context, {
-                  apiKey: this.settings.apiKey,
-                  model: this.settings.model,
-                });
-          const altText = await withTimeout(
-            callPromise,
-            timeoutMs,
-            "Primary endpoint",
-          );
-          const cleaned = cleanAltText(altText);
-          if (cleaned) {
-            image.setAltText(cleaned);
-            return;
-          }
-          throw new Error("Empty alt text response");
-        } catch (error) {
-          lastError = error;
-          console.warn(
-            "[auto-alt-text] primary endpoint failed:",
-            error?.message || error,
-          );
-        }
+    if (!isCurrent()) return null;
+    const fallback = this._fallbackEndpoints(settings);
+    await this._authorize(fallback[0], deadline);
+    let lastError;
+    for (const endpoint of fallback) {
+      if (!isCurrent()) return null;
+      try {
+        return await this._attempt(endpoint, context, settings, deadline, FALLBACK_ATTEMPT_MS);
+      } catch (error) {
+        if (!error.retryable || Date.now() >= deadline) throw error;
+        lastError = error;
       }
     }
+    throw lastError;
+  }
 
-    if (hasFallback) {
-      const models = parseModelList(this.settings.fallbackModels, [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-      ]);
-      const firstUrl = this._resolveGeminiUrl(
-        this.settings.fallbackEndpointUrl,
-        models[0],
-      );
-      const fallbackAllowed = await requestFetchPermission(firstUrl);
-      if (!fallbackAllowed) {
-        lastError = new Error("Fallback endpoint permission declined");
-      } else {
-        for (const model of models) {
-          const modelUrl = this._resolveGeminiUrl(
-            this.settings.fallbackEndpointUrl,
-            model,
-          );
-          try {
-            const altText = await withTimeout(
-              this._callGemini(modelUrl, context, {
-                apiKey: this.settings.fallbackApiKey,
-              }),
-              30000,
-              `Gemini (${model})`,
-            );
-            const cleaned = cleanAltText(altText);
-            if (cleaned) {
-              image.setAltText(cleaned);
-              return;
-            }
-            throw new Error("Empty alt text response");
-          } catch (error) {
-            lastError = error;
-            console.warn(
-              `[auto-alt-text] fallback Gemini (${model}) failed:`,
-              error?.message || error,
-            );
-          }
-        }
-      }
-    }
-
-    console.error("[auto-alt-text] generation failed:", lastError);
-    new Notice(
-      `Auto Alt Text failed: ${lastError?.message || "request error"}`,
-      4000,
+  async _attempt(endpoint, context, settings, deadline, attemptMs) {
+    if (deadline <= Date.now()) throw new RequestError("The total generation time limit expired.");
+    const attemptDeadline = Math.min(deadline, Date.now() + attemptMs);
+    const message = attemptDeadline === deadline
+      ? "The total generation time limit expired."
+      : "The model did not respond before its timeout.";
+    return beforeDeadline(attemptDeadline, new RequestError(message, true), () =>
+      this._requestAltText(endpoint, context, settings),
     );
   }
 
-  async _callOpenAI(url, context, { apiKey = "", model = "" } = {}) {
+  async _requestAltText(endpoint, context, settings) {
+    const image = parseDataUrl(context.dataUrl);
+    const maxTokens = boundedInteger(settings.maxTokens, 300, 64, 2000);
+    const systemPrompt = settings.systemPrompt || DEFAULT_SYSTEM_PROMPT;
+    let userPrompt = "Write accessibility alt text for this image.";
+    if (settings.shareCaption && typeof context.postText === "string" && context.postText.trim()) {
+      const caption = Array.from(context.postText).slice(0, 300).join("");
+      userPrompt += ` The draft caption is context for the image: ${JSON.stringify(caption)}`;
+    }
+
+    const { apiKey, model, provider, url } = endpoint;
     const headers = { "Content-Type": "application/json" };
-    if (apiKey) {
-      headers["Authorization"] = `Bearer ${apiKey}`;
+    const gemini = provider === "gemini";
+    const origin = new URL(url).origin;
+    let payload;
+    if (gemini) {
+      headers["x-goog-api-key"] = apiKey;
+      const generationConfig = { maxOutputTokens: maxTokens, temperature: 0.3 };
+      if (origin === GOOGLE_ORIGIN && model.startsWith("gemini-3.")) {
+        generationConfig.thinkingConfig = { thinkingLevel: "MINIMAL" };
+      }
+      payload = {
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: "user", parts: [{ text: userPrompt }, { inlineData: image }] }],
+        generationConfig,
+      };
+    } else {
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      payload = {
+        ...(model ? { model } : {}),
+        messages: [
+          { role: "system", content: systemPrompt },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: userPrompt },
+              { type: "image_url", image_url: { url: context.dataUrl } },
+            ],
+          },
+        ],
+        ...(origin === "https://api.openai.com"
+          ? { max_completion_tokens: maxTokens }
+          : { max_tokens: maxTokens, temperature: 0.3 }),
+      };
     }
-    const maxTokens = Math.max(
-      64,
-      Math.min(2000, parseInt(this.settings.maxTokens, 10) || 300),
-    );
-    const userPrompt = context.postText
-      ? `Write accessibility alt text for this image. Post caption context: "${context.postText.slice(0, 300)}"`
-      : "Write accessibility alt text for this image.";
 
-    const payload = {
-      ...(model ? { model } : {}),
-      messages: [
-        {
-          role: "system",
-          content: this.settings.systemPrompt || DEFAULT_SYSTEM_PROMPT,
-        },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: userPrompt },
-            { type: "image_url", image_url: { url: context.dataUrl } },
-          ],
-        },
-      ],
-      max_tokens: maxTokens,
-      temperature: 0.3,
-    };
-
-    const res = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
+    const body = JSON.stringify(payload);
+    if (body.length > MAX_REQUEST_LENGTH) {
+      throw new RequestError("The request is too large for Impro's plugin connection.");
+    }
+    let response;
+    try {
+      response = await fetch(url, { method: "POST", headers, body });
+    } catch (error) {
+      // Impro reports host-side errors through a serialized message.
+      if (/failed to fetch|network\s?error|load failed|network request failed/i.test(error?.message)) {
+        throw new RequestError("The endpoint could not be reached.", true);
+      }
+      throw new RequestError("Impro could not send the request to the endpoint.");
+    }
+    if (!response.ok) {
+      const status = response.status;
+      const retryable = [408, 429, 500, 502, 503, 504, 529].includes(status);
+      throw new RequestError(`The endpoint returned HTTP ${status}.`, retryable);
+    }
+    const data = await response.json().catch(() => {
+      throw new RequestError("The endpoint returned invalid JSON.");
     });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ""}`);
+    if (gemini) {
+      const candidate = data?.candidates?.[0];
+      const reason = candidate?.finishReason;
+      if (reason === "MAX_TOKENS") {
+        throw new RequestError("The model ran out of output tokens. Increase Max tokens and try again.");
+      }
+      if (data?.promptFeedback?.blockReason || (reason && reason !== "STOP")) {
+        throw new RequestError("Gemini did not return a complete description.");
+      }
+      const parts = candidate?.content?.parts;
+      const text = Array.isArray(parts)
+        ? parts.filter((part) => !part?.thought && typeof part?.text === "string")
+            .map((part) => part.text).join("")
+        : "";
+      return cleanAltText(text);
     }
-    const data = await res.json();
-    return data?.choices?.[0]?.message?.content || "";
-  }
 
-  async _callGemini(url, context, { apiKey = "" } = {}) {
-    if (!apiKey) {
-      throw new Error("Gemini API key is required");
+    const choice = data?.choices?.[0];
+    if (choice?.finish_reason === "length") {
+      throw new RequestError("The model ran out of output tokens. Increase Max tokens and try again.");
     }
-    const parsed = parseDataUrl(context.dataUrl);
-    if (!parsed) {
-      throw new Error("Unsupported image data URL");
+    if (choice?.message?.refusal || (choice?.finish_reason && choice.finish_reason !== "stop")) {
+      throw new RequestError("The model did not return a complete description.");
     }
-    const maxTokens = Math.max(
-      64,
-      Math.min(2000, parseInt(this.settings.maxTokens, 10) || 300),
-    );
-    const userPrompt = context.postText
-      ? `Write accessibility alt text for this image. Post caption context: "${context.postText.slice(0, 300)}"`
-      : "Write accessibility alt text for this image.";
-
-    const payload = {
-      systemInstruction: {
-        parts: [{ text: this.settings.systemPrompt || DEFAULT_SYSTEM_PROMPT }],
-      },
-      contents: [
-        {
-          role: "user",
-          parts: [
-            { text: userPrompt },
-            {
-              inlineData: {
-                mimeType: parsed.mimeType,
-                data: parsed.base64,
-              },
-            },
-          ],
-        },
-      ],
-      generationConfig: {
-        maxOutputTokens: maxTokens,
-        temperature: 0.3,
-      },
-    };
-
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ""}`);
-    }
-    const data = await res.json();
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    return parts.map((p) => p.text || "").join("");
+    return cleanAltText(choice?.message?.content);
   }
 }
 
