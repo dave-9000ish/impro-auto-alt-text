@@ -220,15 +220,16 @@ class AutoAltTextSettingTab extends PluginSettingTab {
       );
 
     if (this.plugin.activePairing) {
-      const box = containerEl.createEl("div", {
-        cls: "setting-item-description",
-      });
-      box.createEl("p", {
-        text: "Waiting for browser approval — open the link below to sign in and approve:",
-      });
-      box.createEl("a", {
+      const approveSetting = new Setting(containerEl)
+        .setName("Step 2: Approve in browser")
+        .setDesc(
+          "Waiting for approval — open the portal, sign in with Bluesky, and click Approve & connect.",
+        );
+      approveSetting.controlEl.createEl("a", {
+        cls: "rounded-button rounded-button-primary",
         attr: { href: this.plugin.activePairing.approveUrl },
-        text: "Open portal to approve connection",
+        style: { textDecoration: "none" },
+        text: "Approve in portal ↗",
       });
     }
 
