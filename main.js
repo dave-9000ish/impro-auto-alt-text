@@ -32,6 +32,7 @@ const DEFAULT_SYSTEM_PROMPT =
 const DEFAULT_SETTINGS = {
   enabled: false,
   shareCaption: false,
+  portalUrl: "",
   provider: "openai",
   endpointUrl: "",
   apiKey: "",
@@ -191,6 +192,45 @@ class AutoAltTextSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         }),
       );
+
+    new Setting(containerEl)
+      .setName("Key portal URL (optional)")
+      .setDesc(
+        "Connect to an Auto Alt Text key portal to configure your endpoint URL, model, and API key automatically.",
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder("https://your-key-portal.example")
+          .setValue(settings.portalUrl || "")
+          .onChange(async (value) => {
+            settings.portalUrl = value.trim();
+            await this.plugin.saveSettings();
+          }),
+      )
+      .addButton((button) =>
+        button
+          .setButtonText(
+            this.plugin.activePairing ? "Cancel pairing" : "Connect portal",
+          )
+          .onClick(() =>
+            this.plugin.activePairing
+              ? this.plugin.cancelPortalPairing(this)
+              : this.plugin.startPortalPairing(this),
+          ),
+      );
+
+    if (this.plugin.activePairing) {
+      const box = containerEl.createEl("div", {
+        cls: "setting-item-description",
+      });
+      box.createEl("p", {
+        text: "Waiting for browser approval — open the link below to sign in and approve:",
+      });
+      box.createEl("a", {
+        attr: { href: this.plugin.activePairing.approveUrl },
+        text: "Open portal to approve connection",
+      });
+    }
 
     new Setting(containerEl)
       .setName("API provider")
@@ -417,6 +457,7 @@ class AutoAltTextPlugin extends Plugin {
     }
     this.pendingRequests = new Map();
     this.pendingPermissions = new Map();
+    this.activePairing = null;
 
     this.addSettingTab(new AutoAltTextSettingTab(this));
     this.app.on("post-composer-image-added", async (image, context) => {
@@ -428,8 +469,170 @@ class AutoAltTextPlugin extends Plugin {
     });
   }
 
+  onunload() {
+    if (this.activePairing) {
+      this.activePairing.cancelled = true;
+      this.activePairing = null;
+    }
+  }
+
   async saveSettings() {
     await this.saveLocalData({ ...this.settings });
+  }
+
+  cancelPortalPairing(tab) {
+    if (this.activePairing) {
+      this.activePairing.cancelled = true;
+      this.activePairing = null;
+    }
+    tab?.refresh?.();
+    new Notice("Auto Alt Text: Portal pairing cancelled.", 3000);
+  }
+
+  async startPortalPairing(tab, { pollIntervalMs = 2000 } = {}) {
+    if (this.activePairing) {
+      this.activePairing.cancelled = true;
+      this.activePairing = null;
+    }
+    let parsedPortal;
+    try {
+      parsedPortal = endpointUrl(this.settings.portalUrl);
+      if (parsedPortal.search) {
+        throw new RequestError("Enter a portal URL without query parameters.");
+      }
+    } catch (error) {
+      new Notice(`Auto Alt Text: ${describeRequestError(error)}`, 4000);
+      return;
+    }
+
+    const portalOrigin = parsedPortal.origin;
+    const basePath = parsedPortal.pathname.replace(/\/+$/, "");
+    const startUrl = `${portalOrigin}${basePath}/v1/pair/start`;
+    const deadline = Date.now() + 60 * 1000;
+
+    try {
+      await this._authorize({ provider: "openai", url: startUrl }, deadline);
+    } catch (error) {
+      new Notice(`Auto Alt Text: ${describeRequestError(error)}`, 4000);
+      return;
+    }
+
+    let started;
+    try {
+      const res = await fetch(startUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ handle: this.app?.currentUser?.handle || "" }),
+      });
+      if (!res.ok) {
+        throw new RequestError(`The portal returned HTTP ${res.status}.`);
+      }
+      started = await res.json();
+    } catch (error) {
+      new Notice(`Auto Alt Text: ${describeRequestError(error)}`, 4000);
+      return;
+    }
+
+    let approveOrigin;
+    let pollOrigin;
+    try {
+      approveOrigin = endpointUrl(started?.approveUrl).origin;
+      pollOrigin = endpointUrl(started?.pollUrl).origin;
+    } catch {
+      approveOrigin = null;
+      pollOrigin = null;
+    }
+    if (
+      !started?.pollToken ||
+      approveOrigin !== portalOrigin ||
+      pollOrigin !== portalOrigin
+    ) {
+      new Notice("Auto Alt Text: Portal returned an invalid pairing response.", 4000);
+      return;
+    }
+
+    const pairing = {
+      cancelled: false,
+      approveUrl: started.approveUrl,
+    };
+    this.activePairing = pairing;
+    tab?.refresh?.();
+    new Notice(
+      "Auto Alt Text: Open the approval link in Settings to finish connecting.",
+      5000,
+    );
+
+    const pollDeadline =
+      Date.now() + Math.min(300, boundedInteger(started.expiresIn, 300, 30, 300)) * 1000;
+
+    while (!pairing.cancelled && Date.now() < pollDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      if (pairing.cancelled) return;
+
+      let pollRes;
+      try {
+        pollRes = await fetch(started.pollUrl, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${started.pollToken}` },
+        });
+      } catch {
+        continue;
+      }
+
+      if (pollRes.status === 410) {
+        if (this.activePairing === pairing) this.activePairing = null;
+        tab?.refresh?.();
+        new Notice("Auto Alt Text: Portal pairing expired. Try again.", 4000);
+        return;
+      }
+      if (!pollRes.ok) continue;
+
+      let data;
+      try {
+        data = await pollRes.json();
+      } catch {
+        continue;
+      }
+
+      if (data?.status === "denied") {
+        if (this.activePairing === pairing) this.activePairing = null;
+        tab?.refresh?.();
+        new Notice("Auto Alt Text: Portal pairing was cancelled.", 4000);
+        return;
+      }
+
+      if (data?.status === "approved") {
+        let endpointOrigin = null;
+        try {
+          endpointOrigin = endpointUrl(data.endpointUrl).origin;
+        } catch {
+          endpointOrigin = null;
+        }
+        if (endpointOrigin !== portalOrigin || typeof data.apiKey !== "string" || !data.apiKey) {
+          if (this.activePairing === pairing) this.activePairing = null;
+          tab?.refresh?.();
+          new Notice("Auto Alt Text: Portal returned an invalid endpoint configuration.", 5000);
+          return;
+        }
+        this.settings.provider = data.provider === "gemini" ? "gemini" : "openai";
+        this.settings.endpointUrl = data.endpointUrl;
+        if (typeof data.model === "string" && data.model) {
+          this.settings.model = data.model;
+        }
+        this.settings.apiKey = data.apiKey;
+        await this.saveSettings();
+        if (this.activePairing === pairing) this.activePairing = null;
+        tab?.refresh?.();
+        new Notice("Auto Alt Text: Connected! Endpoint, model, and API key saved.", 5000);
+        return;
+      }
+    }
+
+    if (!pairing.cancelled) {
+      if (this.activePairing === pairing) this.activePairing = null;
+      tab?.refresh?.();
+      new Notice("Auto Alt Text: Portal pairing expired. Try again.", 4000);
+    }
   }
 
   _primaryEndpoint(settings) {
