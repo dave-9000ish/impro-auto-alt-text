@@ -4,11 +4,15 @@ Draft image descriptions with **Generate** in Impro’s alt-text dialog, or enab
 
 ## Requirements
 
-Use an Impro build that provides the `post-composer-image-added` and `post-composer-image-alt-request` plugin events (such as the [Composer hooks branch](https://github.com/dave-9000ish/impro/tree/feat/composer-image-alt-text-hooks)). **Generate** leaves suggestions in the dialog until you save, and manual edits made while it runs take priority.
+Use an Impro build with the [0.0.28 composer API](https://github.com/improsocial/impro/blob/main/impro-plugin/docs/docs.md#composeractions) or a compatible later version. Impro provides the SDK. You can use the standard host without the custom composer branch.
+
+Approve the **composer** action permission when installing or updating. This lets the plugin read attached images and draft captions, update image descriptions and temporarily disable posting during generation. Endpoint access still requires separate approval.
+
+**Generate** drafts text in the dialog. Press **Save** to keep it. Automatic generation writes directly to images with empty alt text. Both paths respect changes made while the request is running. While an image is being described, its button shows **Generating…** and the Post button stays disabled until all pending descriptions finish.
 
 ## Installation and setup
 
-1. Extract `plugin-auto-alt-text` into the Impro checkout’s `plugins-local` directory. Start the local app and install **Auto Alt Text** from **Community Plugins**. For published releases, Impro also supports **Settings → Advanced → Install plugin from URL**. [Plugin repository](https://github.com/dave-9000ish/impro-auto-alt-text)
+1. Place `main.js` and `manifest.json` in `plugins-local/auto-alt-text/` in the Impro checkout. Start the local app and install **Auto Alt Text** from **Community Plugins**. For published releases, Impro also supports **Settings → Advanced → Install plugin from URL**. [Plugin repository](https://github.com/dave-9000ish/impro-auto-alt-text)
 2. In **Settings → Plugins → Auto Alt Text**, either:
    - **Key portal (one-click):** Enter a compatible key portal URL in **Key portal URL**, click **Connect portal**, open the approval link to sign in and approve, and your endpoint URL, model, and API key will populate automatically; or
    - **Manual setup:** Choose a provider and enter the full OpenAI-compatible chat-completions URL or a Gemini base URL. A blank Gemini base URL uses Google’s endpoint, and a blank Gemini model uses `gemini-3.5-flash-lite`.

@@ -3,10 +3,12 @@ const {
   PluginSettingTab,
   Setting,
   Notice,
+  VirtualEl,
   fetch,
   requestFetchPermission,
 } = require("@impro.social/impro-plugin");
 
+const ALT_ACTIONS = "image-alt-text-dialog:actions";
 const GOOGLE_ORIGIN = "https://generativelanguage.googleapis.com";
 const DEFAULT_GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash"];
 const LEGACY_FALLBACK_MODELS = "gemini-2.5-flash,gemini-2.5-flash-lite";
@@ -459,18 +461,36 @@ class AutoAltTextPlugin extends Plugin {
     this.pendingRequests = new Map();
     this.pendingPermissions = new Map();
     this.activePairing = null;
+    this.postingDisabled = false;
 
     this.addSettingTab(new AutoAltTextSettingTab(this));
-    this.app.on("post-composer-image-added", async (image, context) => {
-      if (!this.settings.enabled || context.alt?.trim()) return;
-      await this._handleAltRequest(image, context, false);
+    this.app.on("post-composer-open", () => {
+      // The host clears its posting flag when the previous composer closes.
+      this.pendingRequests.clear();
+      this.postingDisabled = false;
     });
-    this.app.on("post-composer-image-alt-request", async (image, context) => {
-      await this._handleAltRequest(image, context, true);
+    this.app.on("post-composer-image-added", (_image, context) => {
+      if (!this.settings.enabled || context.alt?.trim()) return;
+      // The event has a 30s limit. Fallback can take longer, so use the
+      // revision-checked background writer instead of returning a result.
+      void this._handleAltRequest(context.imageId, context);
+    });
+    this.registerSlot(ALT_ACTIONS, ({ imageId }) => {
+      if (!imageId) return null;
+      const busy = this.pendingRequests.has(imageId);
+      const button = new VirtualEl("button");
+      button.addClass("rounded-button rounded-button-secondary");
+      button.setAttr("type", "button");
+      button.setText(busy ? "Generating…" : "Generate");
+      if (busy) button.setAttr("disabled", "");
+      else button.onClick(() => { void this._handleAltRequest(imageId); });
+      return button;
     });
   }
 
   onunload() {
+    this.pendingRequests.clear();
+    this.postingDisabled = false;
     if (this.activePairing) {
       this.activePairing.cancelled = true;
       this.activePairing = null;
@@ -705,32 +725,64 @@ class AutoAltTextPlugin extends Plugin {
     }
   }
 
-  async _handleAltRequest(image, context, manual) {
+  _refreshAction(imageId) {
+    this.refreshSlot(ALT_ACTIONS, { keys: [{ imageId }] }).catch(() => {
+      // The dialog may have closed while generation was running.
+    });
+  }
+
+  async _handleAltRequest(imageId, attachedImage = null) {
+    if (this.pendingRequests.has(imageId)) return;
+    const manual = attachedImage === null;
     const settings = { ...this.settings };
-    const imageId = context.imageId ?? image;
-    const pending = this.pendingRequests.get(imageId);
-    if (pending?.manual && !manual) return;
-    const request = { manual };
-    const initialAlt = context.alt ?? "";
-    const isCurrent = () =>
-      this.pendingRequests.get(imageId) === request &&
-      (context.alt ?? "") === initialAlt;
+    const { composer } = this.app;
+    const request = {};
+    const isCurrent = () => this.pendingRequests.get(imageId) === request;
     this.pendingRequests.set(imageId, request);
     try {
-      const text = await this._generate(context, settings, isCurrent);
-      if (text && isCurrent()) image.setAltText(text);
+      // The host flag is per plugin, so only the final request releases it.
+      await composer.setPostingDisabled(true);
+      this.postingDisabled = true;
+      if (!isCurrent()) return;
+      this._refreshAction(imageId);
+      const context = attachedImage ?? await composer.getImage(imageId);
+      if (!isCurrent()) return;
+      if (!context || !Number.isInteger(context.revision)) {
+        throw new RequestError("Could not read this image. Reopen the alt-text dialog and try again.");
+      }
+      const text = await this._generate(context, settings, isCurrent, manual);
+      if (!text || !isCurrent()) return;
+      const options = { revision: context.revision };
+      if (manual) {
+        // Leave the suggestion unsaved until the user explicitly presses Save.
+        await composer.setAltTextInput(imageId, text, options);
+      } else {
+        await composer.setImageAltText(imageId, text, options);
+      }
+      // A false result means the image, revision or dialog changed. Never
+      // retry without the original revision or switch to the other setter.
     } catch (error) {
       if (isCurrent()) {
-        new Notice(`Auto Alt Text: ${describeRequestError(error)}`, 5000);
+        const message = error instanceof RequestError
+          ? error.message
+          : "Could not access the composer. Check Impro and the composer permission.";
+        new Notice(`Auto Alt Text: ${message}`, 5000);
       }
     } finally {
-      if (this.pendingRequests.get(imageId) === request) {
+      if (isCurrent()) {
         this.pendingRequests.delete(imageId);
+        if (!this.pendingRequests.size && this.postingDisabled) {
+          this.postingDisabled = false;
+          await composer.setPostingDisabled(false).catch(() => {
+            new Notice("Auto Alt Text: Could not re-enable posting. Reopen the composer.", 5000);
+          });
+        }
+        this._refreshAction(imageId);
       }
     }
   }
 
-  async _generate(context, settings, isCurrent) {
+  async _generate(context, settings, isCurrent, manual) {
     const deadline = Date.now() + boundedInteger(settings.totalTimeoutSeconds, 50, 5, 180) * 1000;
     const primary = this._primaryEndpoint(settings);
     const useFallback = settings.fallbackEnabled && settings.fallbackApiKey;
@@ -747,7 +799,7 @@ class AutoAltTextPlugin extends Plugin {
       }
     }
     if (!useFallback) {
-      if (context.reason === "regenerate") {
+      if (manual) {
         throw new RequestError("Configure an endpoint URL in plugin settings.");
       }
       return null;

@@ -1,10 +1,11 @@
 {
   "id": "auto-alt-text",
   "name": "Auto Alt Text",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "author": "dave-9000ish",
   "description": "Drafts image alt text in the Impro composer using an OpenAI-compatible or Gemini vision endpoint.",
   "permissions": {
-    "userFetch": true
+    "userFetch": true,
+    "actions": ["composer"]
   }
 }
